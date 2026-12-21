@@ -52,16 +52,12 @@ type State struct {
 // per family, its ports one `meta l4proto . th dport` set, and egress named ports one
 // `addr . proto . port` set per family. Only ingress named ports depend on the target pod.
 func Compile(s State) string {
-	pols := slices.Clone(s.Policies)
-	slices.SortFunc(pols, func(a, b networkingv1.NetworkPolicy) int {
-		return cmp.Or(cmp.Compare(a.Namespace, b.Namespace), cmp.Compare(a.Name, b.Name))
-	})
+	pols := sortedPolicies(s)
 	local := slices.Clone(s.Local)
 	slices.SortFunc(local, func(a, b Pod) int { return cmp.Compare(a.Veth, b.Veth) })
 
 	c := &compiler{s: s, done: map[string]*rule{}}
-	var inMap, outMap []string
-	var chains strings.Builder
+	var targets []chains
 	for _, p := range local {
 		if p.HostNetwork || p.Veth == "" || len(p.IPs) == 0 {
 			continue
@@ -83,17 +79,32 @@ func Compile(s State) string {
 				}
 			}
 		}
+		targets = append(targets, chains{p.Veth, isoIn, isoOut, in, out})
+	}
+	return c.table(targets)
+}
+
+type chains struct {
+	veth          string
+	isoIn, isoOut bool
+	in, out       []string
+}
+
+func (c *compiler) table(targets []chains) string {
+	var inMap, outMap []string
+	var chains strings.Builder
+	for _, p := range targets {
 		for _, ch := range []struct {
 			iso    bool
 			prefix string
 			vmap   *[]string
 			rules  []string
-		}{{isoIn, "in_", &inMap, in}, {isoOut, "out_", &outMap, out}} {
+		}{{p.isoIn, "in_", &inMap, p.in}, {p.isoOut, "out_", &outMap, p.out}} {
 			if !ch.iso {
 				continue
 			}
-			*ch.vmap = append(*ch.vmap, fmt.Sprintf("%q : jump %s%s", p.Veth, ch.prefix, p.Veth))
-			fmt.Fprintf(&chains, "\tchain %s%s {\n", ch.prefix, p.Veth)
+			*ch.vmap = append(*ch.vmap, fmt.Sprintf("%q : jump %s%s", p.veth, ch.prefix, p.veth))
+			fmt.Fprintf(&chains, "\tchain %s%s {\n", ch.prefix, p.veth)
 			for _, r := range ch.rules {
 				fmt.Fprintf(&chains, "\t\t%s\n", r)
 			}
@@ -174,18 +185,20 @@ type rule struct {
 	egress []string // egress named ports: whole lines
 }
 
-type block struct {
-	cidr   netip.Prefix
-	except []netip.Prefix
-}
-
 func (c *compiler) rule(name, namespace string, list []networkingv1.NetworkPolicyPeer, ports []networkingv1.NetworkPolicyPort, dir string) *rule {
 	if r, ok := c.done[name]; ok {
 		return r
 	}
-	r := &rule{any: len(ports) == 0}
+	g, named := c.resolve(namespace, list, ports, dir)
+	r := c.render(name, dir, g)
+	r.named = named
 	c.done[name] = r
+	return r
+}
 
+// resolve evaluates selectors and named egress ports on the trusted machine.
+// Only named ingress ports still depend on which local Pod a rule targets.
+func (c *compiler) resolve(namespace string, list []networkingv1.NetworkPolicyPeer, ports []networkingv1.NetworkPolicyPort, dir string) (grant, []networkingv1.NetworkPolicyPort) {
 	// Peers: pod addresses (in one named set per family) and IP blocks.
 	anyPeer := len(list) == 0
 	var pods []netip.Addr
@@ -196,10 +209,10 @@ func (c *compiler) rule(name, namespace string, list []networkingv1.NetworkPolic
 			if err != nil {
 				continue
 			}
-			bl := block{cidr: cidr.Masked()}
+			bl := block{CIDR: cidr.Masked()}
 			for _, e := range b.Except {
 				if ep, err := netip.ParsePrefix(e); err == nil {
-					bl.except = append(bl.except, ep.Masked())
+					bl.Except = append(bl.Except, ep.Masked())
 				}
 			}
 			blocks = append(blocks, bl)
@@ -232,25 +245,68 @@ func (c *compiler) rule(name, namespace string, list []networkingv1.NetworkPolic
 			return true
 		}
 		for _, b := range blocks {
-			if b.cidr.Contains(a) && !slices.ContainsFunc(b.except, func(e netip.Prefix) bool { return e.Contains(a) }) {
+			if b.CIDR.Contains(a) && !slices.ContainsFunc(b.Except, func(e netip.Prefix) bool { return e.Contains(a) }) {
 				return true
 			}
 		}
 		return false
 	}
-	if anyPeer {
+	g := grant{AnyPeer: anyPeer, AnyPort: len(ports) == 0, Addresses: pods, Blocks: blocks}
+	var named []networkingv1.NetworkPolicyPort
+	// Ports.
+	var egressNamed []networkingv1.NetworkPolicyPort
+	for _, pp := range ports {
+		pr := proto(pp.Protocol)
+		switch {
+		case pp.Port == nil:
+			g.Ports = append(g.Ports, portRange{pr, 0, 65535})
+		case pp.Port.Type == intstr.Int && pp.EndPort != nil:
+			g.Ports = append(g.Ports, portRange{pr, pp.Port.IntVal, *pp.EndPort})
+		case pp.Port.Type == intstr.Int:
+			g.Ports = append(g.Ports, portRange{pr, pp.Port.IntVal, pp.Port.IntVal})
+		case dir == "saddr":
+			named = append(named, pp)
+		default:
+			egressNamed = append(egressNamed, pp)
+		}
+	}
+	if len(egressNamed) > 0 {
+		for _, p := range c.s.All {
+			if p.HostNetwork {
+				continue
+			}
+			for _, pp := range egressNamed {
+				for _, port := range namedPort(p, pp) {
+					for _, a := range p.IPs {
+						if has(a) {
+							g.Endpoints = append(g.Endpoints, endpoint{a, port.Protocol, port.From})
+						}
+					}
+				}
+			}
+		}
+
+		// Stable order even when the API's Pod iteration order changes.
+		slices.SortFunc(g.Endpoints, func(a, b endpoint) int {
+			return cmp.Or(a.Address.Compare(b.Address), cmp.Compare(a.Protocol, b.Protocol), cmp.Compare(a.Port, b.Port))
+		})
+		g.Endpoints = slices.Compact(g.Endpoints)
+		if len(g.Ports) == 0 {
+			// Only the resolved endpoints can match this rule.
+			g.Addresses, g.Blocks, g.AnyPeer = nil, nil, false
+		}
+	}
+	return g, named
+}
+
+func (c *compiler) render(name, dir string, g grant) *rule {
+	r := &rule{any: g.AnyPort, ports: g.Ports}
+	if g.AnyPeer {
 		r.peers = []string{""}
 	}
-	// A rule whose ports are all named egress ports matches through its named sets only.
-	usesPeers := len(ports) == 0 || slices.ContainsFunc(ports, func(pp networkingv1.NetworkPolicyPort) bool {
-		return pp.Port == nil || pp.Port.Type == intstr.Int || dir == "saddr"
-	})
 	for _, fam := range []string{"ip", "ip6"} {
-		if !usesPeers {
-			break
-		}
 		var el []string
-		for _, a := range pods {
+		for _, a := range g.Addresses {
 			if family(a) == fam {
 				el = append(el, a.String())
 			}
@@ -261,11 +317,11 @@ func (c *compiler) rule(name, namespace string, list []networkingv1.NetworkPolic
 			r.peers = append(r.peers, fmt.Sprintf("%s %s @%s", fam, dir, set))
 		}
 	}
-	for _, b := range blocks {
-		fam := family(b.cidr.Addr())
-		e := fmt.Sprintf("%s %s %s", fam, dir, b.cidr)
+	for _, b := range g.Blocks {
+		fam := family(b.CIDR.Addr())
+		e := fmt.Sprintf("%s %s %s", fam, dir, b.CIDR)
 		var ex []string
-		for _, x := range b.except {
+		for _, x := range b.Except {
 			if family(x.Addr()) == fam {
 				ex = append(ex, x.String())
 			}
@@ -276,38 +332,11 @@ func (c *compiler) rule(name, namespace string, list []networkingv1.NetworkPolic
 		r.peers = append(r.peers, e)
 	}
 
-	// Ports.
-	var egressNamed []networkingv1.NetworkPolicyPort
-	for _, pp := range ports {
-		pr := proto(pp.Protocol)
-		switch {
-		case pp.Port == nil:
-			r.ports = append(r.ports, portRange{pr, 0, 65535})
-		case pp.Port.Type == intstr.Int && pp.EndPort != nil:
-			r.ports = append(r.ports, portRange{pr, pp.Port.IntVal, *pp.EndPort})
-		case pp.Port.Type == intstr.Int:
-			r.ports = append(r.ports, portRange{pr, pp.Port.IntVal, pp.Port.IntVal})
-		case dir == "saddr":
-			r.named = append(r.named, pp)
-		default:
-			egressNamed = append(egressNamed, pp)
-		}
-	}
-	if len(egressNamed) > 0 {
+	if len(g.Endpoints) > 0 {
 		el := map[string][]string{}
-		for _, p := range c.s.All {
-			if p.HostNetwork {
-				continue
-			}
-			for _, pp := range egressNamed {
-				for _, port := range namedPort(p, pp) {
-					for _, a := range p.IPs {
-						if has(a) {
-							el[family(a)] = append(el[family(a)], fmt.Sprintf("%s . %s . %d", a, port.proto, port.lo))
-						}
-					}
-				}
-			}
+		for _, e := range g.Endpoints {
+			fam := family(e.Address)
+			el[fam] = append(el[fam], fmt.Sprintf("%s . %s . %d", e.Address, e.Protocol, e.Port))
 		}
 		for _, fam := range []string{"ip", "ip6"} {
 			if e := el[fam]; len(e) > 0 {
@@ -344,28 +373,31 @@ func (r *rule) lines(target *Pod) []string {
 }
 
 type portRange struct {
-	proto  string
-	lo, hi int32
+	Protocol string `json:"protocol"`
+	From     int32  `json:"from"`
+	To       int32  `json:"to"`
 }
 
 // merge renders ranges as set elements, overlapping and adjacent ones joined: an interval set
 // refuses overlaps.
 func merge(rs []portRange) []string {
 	rs = slices.Clone(rs)
-	slices.SortFunc(rs, func(a, b portRange) int { return cmp.Or(cmp.Compare(a.proto, b.proto), cmp.Compare(a.lo, b.lo)) })
+	slices.SortFunc(rs, func(a, b portRange) int {
+		return cmp.Or(cmp.Compare(a.Protocol, b.Protocol), cmp.Compare(a.From, b.From))
+	})
 	var m []portRange
 	for _, r := range rs {
-		if n := len(m); n > 0 && m[n-1].proto == r.proto && r.lo <= m[n-1].hi+1 {
-			m[n-1].hi = max(m[n-1].hi, r.hi)
+		if n := len(m); n > 0 && m[n-1].Protocol == r.Protocol && r.From <= m[n-1].To+1 {
+			m[n-1].To = max(m[n-1].To, r.To)
 			continue
 		}
 		m = append(m, r)
 	}
 	out := make([]string, len(m))
 	for i, r := range m {
-		out[i] = fmt.Sprintf("%s . %d", r.proto, r.lo)
-		if r.hi != r.lo {
-			out[i] += fmt.Sprintf("-%d", r.hi)
+		out[i] = fmt.Sprintf("%s . %d", r.Protocol, r.From)
+		if r.To != r.From {
+			out[i] += fmt.Sprintf("-%d", r.To)
 		}
 	}
 	return out

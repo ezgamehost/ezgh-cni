@@ -230,11 +230,11 @@ func (d *daemon) save() error {
 		s.Unassign = &pendingUnassign{Prefix: *d.unassigning, Key: d.keys[unassign]}
 	}
 	b, _ := json.Marshal(s)
-	return writeFile(d.allocationsPath(), b, 0o600)
+	return WriteFile(d.allocationsPath(), b, 0o600)
 }
 
-// writeFile replaces path durably: a temporary file, fsync, rename, fsync of the directory.
-func writeFile(path string, b []byte, mode os.FileMode) error {
+// WriteFile replaces path durably: a temporary file, fsync, rename, fsync of the directory.
+func WriteFile(path string, b []byte, mode os.FileMode) error {
 	f, err := os.CreateTemp(filepath.Dir(path), ".tmp-*")
 	if err != nil {
 		return err

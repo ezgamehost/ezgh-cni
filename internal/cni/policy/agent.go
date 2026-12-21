@@ -59,7 +59,7 @@ func Run(ctx context.Context, o Options) error {
 	if o.RetryBase == 0 {
 		o.RetryBase = time.Second
 	}
-	f := informers.NewSharedInformerFactoryWithOptions(o.Kube, 0, informers.WithTransform(transform))
+	f := informers.NewSharedInformerFactoryWithOptions(o.Kube, 0, informers.WithTransform(Trim))
 	pods, nss, pols := f.Core().V1().Pods(), f.Core().V1().Namespaces(), f.Networking().V1().NetworkPolicies()
 	kick := make(chan struct{}, 1)
 	poke := func(any) {
@@ -69,7 +69,7 @@ func Run(ctx context.Context, o Options) error {
 		}
 	}
 	h := cache.ResourceEventHandlerFuncs{AddFunc: poke, DeleteFunc: poke, UpdateFunc: func(old, n any) {
-		if changed(old, n) {
+		if Changed(old, n) {
 			poke(n)
 		}
 	}}
@@ -177,26 +177,7 @@ func build(o Options, pods corelisters.PodLister, nss corelisters.NamespaceListe
 		if kp.Status.Phase == corev1.PodSucceeded || kp.Status.Phase == corev1.PodFailed {
 			continue
 		}
-		p := Pod{Namespace: kp.Namespace, Name: kp.Name, Labels: kp.Labels, HostNetwork: kp.Spec.HostNetwork}
-		for _, ip := range kp.Status.PodIPs {
-			if a, err := netip.ParseAddr(ip.IP); err == nil {
-				p.IPs = append(p.IPs, a)
-			}
-		}
-		// Named ports as upstream's FindPort: containers and restartable (sidecar) init containers.
-		cs := slices.Clone(kp.Spec.Containers)
-		for _, c := range kp.Spec.InitContainers {
-			if c.RestartPolicy != nil && *c.RestartPolicy == corev1.ContainerRestartPolicyAlways {
-				cs = append(cs, c)
-			}
-		}
-		for _, c := range cs {
-			for _, cp := range c.Ports {
-				if cp.Name != "" {
-					p.Ports = append(p.Ports, NamedPort{Name: cp.Name, Protocol: string(cp.Protocol), Port: cp.ContainerPort})
-				}
-			}
-		}
+		p := FromPod(kp)
 		s.All = append(s.All, p)
 		if kp.Spec.NodeName == o.Node {
 			for _, a := range p.IPs {
@@ -215,9 +196,34 @@ func build(o Options, pods corelisters.PodLister, nss corelisters.NamespaceListe
 	return Compile(s), missing, nil
 }
 
-// transform keeps only what build reads (plus the resource version), so the cluster-wide pod cache
+// FromPod extracts the named ports and peer identity that both policy agents use.
+func FromPod(kp *corev1.Pod) Pod {
+	p := Pod{Namespace: kp.Namespace, Name: kp.Name, Labels: kp.Labels, HostNetwork: kp.Spec.HostNetwork}
+	for _, ip := range kp.Status.PodIPs {
+		if a, err := netip.ParseAddr(ip.IP); err == nil {
+			p.IPs = append(p.IPs, a)
+		}
+	}
+	// Named ports as upstream's FindPort: containers and restartable (sidecar) init containers.
+	cs := slices.Clone(kp.Spec.Containers)
+	for _, c := range kp.Spec.InitContainers {
+		if c.RestartPolicy != nil && *c.RestartPolicy == corev1.ContainerRestartPolicyAlways {
+			cs = append(cs, c)
+		}
+	}
+	for _, c := range cs {
+		for _, cp := range c.Ports {
+			if cp.Name != "" {
+				p.Ports = append(p.Ports, NamedPort{Name: cp.Name, Protocol: string(cp.Protocol), Port: cp.ContainerPort})
+			}
+		}
+	}
+	return p
+}
+
+// Trim keeps only what build reads (plus the resource version), so the cluster-wide pod cache
 // holds a few fields per pod. Init containers stay only when restartable (they serve named ports).
-func transform(obj any) (any, error) {
+func Trim(obj any) (any, error) {
 	switch o := obj.(type) {
 	case *corev1.Pod:
 		p := &corev1.Pod{ObjectMeta: trimMeta(o.ObjectMeta),
@@ -244,8 +250,8 @@ func trimMeta(m metav1.ObjectMeta) metav1.ObjectMeta {
 	return metav1.ObjectMeta{Name: m.Name, Namespace: m.Namespace, Labels: m.Labels, ResourceVersion: m.ResourceVersion}
 }
 
-// changed reports whether an update touched anything transform keeps besides the resource version.
-func changed(old, n any) bool {
+// Changed reports whether an update touched anything Trim keeps besides the resource version.
+func Changed(old, n any) bool {
 	a, ok1 := old.(runtime.Object)
 	b, ok2 := n.(runtime.Object)
 	if !ok1 || !ok2 {

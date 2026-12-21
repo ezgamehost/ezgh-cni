@@ -205,7 +205,7 @@ func TestTransformKeepsOnlyWhatCompiles(t *testing.T) {
 	p.Spec.Containers = []corev1.Container{{Name: "app", Image: "nginx", Env: []corev1.EnvVar{{Name: "A", Value: "b"}}, Ports: []corev1.ContainerPort{{Name: "http", ContainerPort: 80, Protocol: corev1.ProtocolTCP}}}}
 	p.Spec.InitContainers = []corev1.Container{{Name: "setup", Image: "busybox"}, {Name: "proxy", RestartPolicy: &always, Ports: []corev1.ContainerPort{{Name: "admin", ContainerPort: 9901, Protocol: corev1.ProtocolTCP}}}}
 	p.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady}}
-	got, err := transform(p)
+	got, err := Trim(p)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -217,7 +217,7 @@ func TestTransformKeepsOnlyWhatCompiles(t *testing.T) {
 	}
 	np := pol("p", sel("app", "web"), ingress, nil, nil)
 	np.ManagedFields, np.Annotations = []metav1.ManagedFieldsEntry{{Manager: "kubectl"}}, map[string]string{"a": "b"}
-	if gp, _ := transform(&np); gp.(*networkingv1.NetworkPolicy).ManagedFields != nil || gp.(*networkingv1.NetworkPolicy).Annotations != nil ||
+	if gp, _ := Trim(&np); gp.(*networkingv1.NetworkPolicy).ManagedFields != nil || gp.(*networkingv1.NetworkPolicy).Annotations != nil ||
 		gp.(*networkingv1.NetworkPolicy).Spec.PolicyTypes[0] != networkingv1.PolicyTypeIngress {
 		t.Fatal(gp)
 	}

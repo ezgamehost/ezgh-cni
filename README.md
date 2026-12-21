@@ -10,26 +10,30 @@ its source code; you don't need to deploy it yourself.
 
 ## Features
 
-- **VPC-native addresses.** Pod addresses come from IPv4 /28 and IPv6 /80 prefixes delegated to the
-  node's private network interface, assigned and released as pods come and go.
-- **Internet egress.** IPv4 traffic leaving the VPC is translated to the node's address. IPv6 pod
-  traffic stays within the VPC.
+- **VPC-native addresses.** Ordinary nodes allocate from delegated IPv4 /28 and IPv6 /80 prefixes.
+  A single-Pod worker receives one preallocated address in each family.
+- **Internet egress.** Ordinary nodes translate external IPv4 traffic to the node's address. A
+  single-Pod worker leaves translation to its host. IPv6 Pod traffic stays within the VPC.
 - **Metadata isolation.** Pods can't reach the instance metadata service.
 - **NetworkPolicy.** Ingress and egress policies are compiled into nftables on each node.
-- **hostPort.** Supported through the upstream `portmap` plugin.
+- **hostPort.** Supported on ordinary nodes through the upstream `portmap` plugin.
 
 ## Components
 
-One binary, `ezgh-vpc-cni`, runs in four modes:
+The `ezgh-vpc-cni` binary has six modes.
 
 | Mode | Purpose |
 | --- | --- |
-| CNI plugin | Invoked by containerd for each pod: creates the pod's interface, addresses and routes |
+| CNI plugin | Handles containerd's ADD, CHECK and DEL calls for interfaces, addresses and routes |
 | `install` | Init container that installs `ezgh-vpc-cni` and `portmap` into the node's CNI directory |
 | `ipamd` | Node daemon that manages delegated prefixes through the EZGH network API using the node's instance credentials, and writes the CNI configuration |
 | `policy` | Node daemon that watches Pods, Namespaces and NetworkPolicies and keeps the node's nftables rules current |
+| `guest` | Single-Pod worker service that owns one routed lease, its veth and its policy gate |
+| `policy-server` | Control-plane service that streams one bound Pod's resolved policy over mutual TLS |
 
-The node's cluster details are read from `/etc/kubernetes/ezgh/join.json`. Logs are structured JSON.
+Ordinary nodes read cluster details from `/etc/kubernetes/ezgh/join.json`. The
+[single-Pod worker](docs/guest.md) uses a private bootstrap file and a dedicated Unix socket.
+Logs are structured JSON.
 
 ## Container image and binaries
 

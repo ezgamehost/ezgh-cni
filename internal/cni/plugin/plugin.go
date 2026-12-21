@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"time"
 
 	"github.com/containernetworking/cni/pkg/skel"
@@ -35,6 +36,7 @@ const (
 type NetConf struct {
 	types.PluginConf
 	Socket string `json:"socket"`
+	Guest  bool   `json:"guest,omitempty"`
 }
 
 // Main runs the plugin (CNI_COMMAND is set).
@@ -61,6 +63,9 @@ func parse(args *skel.CmdArgs) (*NetConf, error) {
 	if err := json.Unmarshal(args.StdinData, &c); err != nil {
 		return nil, fmt.Errorf("ezgh-vpc-cni: config: %w", err)
 	}
+	if c.Guest && c.Socket == "" {
+		c.Socket = ipamd.GuestSocket
+	}
 	if c.Socket == "" {
 		c.Socket = "/run/ezgh-vpc-cni/ipamd.sock"
 	}
@@ -77,6 +82,7 @@ type podArgs struct {
 	types.CommonArgs
 	K8S_POD_NAMESPACE types.UnmarshallableString //nolint:revive // CNI_ARGS names
 	K8S_POD_NAME      types.UnmarshallableString //nolint:revive
+	K8S_POD_UID       types.UnmarshallableString //nolint:revive
 }
 
 func cmdAdd(args *skel.CmdArgs) error {
@@ -91,17 +97,38 @@ func cmdAdd(args *skel.CmdArgs) error {
 	return types.PrintResult(r, c.CNIVersion)
 }
 
-// Add asks ipamd, then wires the pod; on a wiring failure it removes what it made.
-func Add(c *NetConf, args *skel.CmdArgs) (*current.Result, error) {
+func guestRequest(args *skel.CmdArgs) (ipamd.GuestRequest, error) {
 	var pa podArgs
 	pa.IgnoreUnknown = true
 	if err := types.LoadArgs(args.Args, &pa); err != nil {
-		return nil, fmt.Errorf("ezgh-vpc-cni: CNI_ARGS: %w", err)
+		return ipamd.GuestRequest{}, fmt.Errorf("ezgh-vpc-cni: CNI_ARGS: %w", err)
+	}
+	return ipamd.GuestRequest{AddRequest: ipamd.AddRequest{ContainerID: args.ContainerID, IfName: args.IfName, Netns: args.Netns,
+		Namespace: string(pa.K8S_POD_NAMESPACE), Pod: string(pa.K8S_POD_NAME)}, PodUID: string(pa.K8S_POD_UID)}, nil
+}
+
+// Add lets the guest daemon serialize wiring and policy activation under its
+// single-lease lock. On regular nodes the plugin still wires ipamd's allocation.
+func Add(c *NetConf, args *skel.CmdArgs) (*current.Result, error) {
+	in, err := guestRequest(args)
+	if err != nil {
+		return nil, err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	a, err := ipamd.Client{Socket: c.Socket}.Add(ctx, ipamd.AddRequest{ContainerID: args.ContainerID, IfName: args.IfName, Netns: args.Netns,
-		Namespace: string(pa.K8S_POD_NAMESPACE), Pod: string(pa.K8S_POD_NAME)})
+	client := ipamd.Client{Socket: c.Socket}
+	if c.Guest {
+		out, err := client.Guest(ctx, "add", in)
+		if err != nil {
+			return nil, err
+		}
+		mac, err := net.ParseMAC(out.PodMAC)
+		if err != nil || !out.IPv4.Is4() || !out.IPv6.Is6() || out.IPv6.Is4In6() {
+			return nil, fmt.Errorf("ezgh-vpc-cni: invalid guest attachment")
+		}
+		return result(args.ContainerID, args.IfName, args.Netns, mac, out.AddResponse), nil
+	}
+	a, err := client.Add(ctx, in.AddRequest)
 	if err != nil {
 		return nil, err
 	}
@@ -154,6 +181,18 @@ func cmdDel(args *skel.CmdArgs) error {
 	if err != nil {
 		return err
 	}
+	if c.Guest {
+		// A delayed DEL for the previous container must never remove the
+		// current owner's shared host routes or policy.
+		in, err := guestRequest(args)
+		if err != nil {
+			return err
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		_, err = ipamd.Client{Socket: c.Socket}.Guest(ctx, "del", in)
+		return err
+	}
 	if err := Unwire(args.ContainerID, args.IfName, prevAddrs(c)); err != nil {
 		return fmt.Errorf("ezgh-vpc-cni: %w", err)
 	}
@@ -170,6 +209,22 @@ func cmdCheck(args *skel.CmdArgs) error {
 	addrs := prevAddrs(c)
 	if len(addrs) == 0 {
 		return fmt.Errorf("ezgh-vpc-cni: CHECK needs the previous result")
+	}
+	if c.Guest {
+		in, err := guestRequest(args)
+		if err != nil {
+			return err
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		out, err := ipamd.Client{Socket: c.Socket}.Guest(ctx, "check", in)
+		if err != nil {
+			return err
+		}
+		if !slices.Equal(addrs, []netip.Addr{out.IPv4, out.IPv6}) {
+			return fmt.Errorf("ezgh-vpc-cni: previous result differs from guest lease")
+		}
+		return nil
 	}
 	if err := Check(args.ContainerID, args.IfName, addrs); err != nil {
 		return fmt.Errorf("ezgh-vpc-cni: %w", err)

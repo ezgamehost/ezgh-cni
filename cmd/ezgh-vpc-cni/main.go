@@ -1,10 +1,12 @@
 // Command ezgh-vpc-cni is the node's pod networking: the CNI
-// plugin when containerd runs it (CNI_COMMAND set, no arguments), else a subcommand of the vpc-cni
-// add-on's DaemonSet: install (the init container), ipamd, policy.
+// plugin when containerd runs it (CNI_COMMAND set, no arguments), else a
+// DaemonSet command (install, ipamd, policy), single-Pod guest service
+// (guest) or a standalone control-plane policy stream (policy-server).
 package main
 
 import (
 	"context"
+	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -15,6 +17,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/clientcmd"
 
+	"github.com/ezgamehost/ezgh-cni/internal/cni/guest"
 	"github.com/ezgamehost/ezgh-cni/internal/cni/ipamd"
 	"github.com/ezgamehost/ezgh-cni/internal/cni/plugin"
 	"github.com/ezgamehost/ezgh-cni/internal/cni/policy"
@@ -48,8 +51,12 @@ func main() {
 		err = runIpamd()
 	case "policy":
 		err = runPolicy()
+	case "guest":
+		err = runGuest(os.Args[2:])
+	case "policy-server":
+		err = runPolicyServer(os.Args[2:])
 	default:
-		err = fmt.Errorf("usage: ezgh-vpc-cni plugin|install|ipamd|policy")
+		err = fmt.Errorf("usage: ezgh-vpc-cni plugin|install|ipamd|policy|guest|policy-server")
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "ezgh-vpc-cni:", err)
@@ -132,4 +139,45 @@ func client() (kubernetes.Interface, error) {
 		return nil, err
 	}
 	return kubernetes.NewForConfig(cfg)
+}
+
+func runGuest(args []string) error {
+	fs := flag.NewFlagSet("guest", flag.ContinueOnError)
+	config := fs.String("config", "/run/ezgh-vpc-cni/guest.json", "private single-Pod lease configuration")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 || !filepath.IsAbs(*config) {
+		return fmt.Errorf("usage: ezgh-vpc-cni guest -config <absolute path>")
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer stop()
+	return guest.Run(ctx, *config, logging.New(os.Stderr, "ezgh-vpc-cni", false))
+}
+
+func runPolicyServer(args []string) error {
+	fs := flag.NewFlagSet("policy-server", flag.ContinueOnError)
+	listen := fs.String("listen", ":"+guest.PolicyPort, "private member listen address")
+	kc := fs.String("kubeconfig", "", "read-only policy server kubeconfig")
+	ca := fs.String("ca-file", "", "cluster client CA")
+	cert := fs.String("cert-file", "", "private endpoint certificate")
+	key := fs.String("key-file", "", "private endpoint key")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 || *listen == "" || !filepath.IsAbs(*kc) || !filepath.IsAbs(*ca) || !filepath.IsAbs(*cert) || !filepath.IsAbs(*key) {
+		return fmt.Errorf("usage: ezgh-vpc-cni policy-server [-listen :9457] -kubeconfig <path> -ca-file <path> -cert-file <path> -key-file <path>")
+	}
+	cfg, err := clientcmd.BuildConfigFromFlags("", *kc)
+	if err != nil {
+		return err
+	}
+	cfg.QPS, cfg.Burst = 20, 40
+	kube, err := kubernetes.NewForConfig(cfg)
+	if err != nil {
+		return err
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer stop()
+	return guest.RunPolicyServer(ctx, kube, *listen, *ca, *cert, *key, logging.New(os.Stderr, "ezgh-sandbox-policy", false))
 }

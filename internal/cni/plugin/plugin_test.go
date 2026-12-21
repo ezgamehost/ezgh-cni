@@ -43,3 +43,19 @@ func TestIpamdDownIsAnError(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestGuestUsesDedicatedSocketAndBinding(t *testing.T) {
+	args := &skel.CmdArgs{ContainerID: "abc", IfName: "eth0", Netns: "/run/netns/p", Args: "K8S_POD_NAMESPACE=work;K8S_POD_NAME=api;K8S_POD_UID=uid;IgnoreUnknown=1", StdinData: []byte(`{"cniVersion":"1.0.0","name":"ezgh-vpc-cni","type":"ezgh-vpc-cni","guest":true}`)}
+	c, err := parse(args)
+	if err != nil || !c.Guest || c.Socket != "/run/ezgh-vpc-cni/guest.sock" {
+		t.Fatalf("guest config %+v, %v", c, err)
+	}
+	req, err := guestRequest(args)
+	if err != nil || req.PodUID != "uid" || req.Namespace != "work" || req.Pod != "api" || req.ContainerID != "abc" || req.Netns != args.Netns {
+		t.Fatalf("missing guest binding: %+v %v", req, err)
+	}
+	c.Socket = "/nonexistent/guest.sock"
+	if _, err := Add(c, args); err == nil || !strings.Contains(err.Error(), c.Socket) {
+		t.Errorf("guest should fail if its service is unavailable: %v", err)
+	}
+}
