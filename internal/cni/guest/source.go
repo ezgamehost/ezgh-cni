@@ -170,7 +170,10 @@ func (s *source) confirm(ctx context.Context, b Binding, target *v1.Pod, namespa
 	if err != nil {
 		return errSync
 	}
-	if !b.matches(n, p, ns) || p.DeletionTimestamp != nil || ns.DeletionTimestamp != nil {
+	// A policy stream may reconnect during preStop and connection drain.
+	// Deletion intent does not end the lease. Apply the same identity and
+	// terminal-phase checks as on every update to an established stream.
+	if !b.matches(n, p, ns) {
 		return errDenied
 	}
 	live, _ := trim(p)

@@ -76,6 +76,32 @@ func (noPeerList) List(labels.Selector) ([]*v1.Pod, error) {
 	return nil, errors.New("unexpected peer scan")
 }
 
+func TestFreshPolicySupportsGracePeriod(t *testing.T) {
+	b := testBinding()
+	n, p, ns := objects(b)
+	at := metav1.Now()
+	p.DeletionTimestamp = &at
+	ns.DeletionTimestamp = &at
+	client := fake.NewClientset(n, p, ns)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	s, err := watchCluster(ctx, client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.stop()
+	if _, err = s.snapshot(ctx, b, true); err != nil {
+		t.Fatal("a reconnect denied the terminating Pod", err)
+	}
+	p.Status.Phase = v1.PodFailed
+	if _, err = client.CoreV1().Pods(b.Namespace).UpdateStatus(ctx, p, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.snapshot(ctx, b, true); !errors.Is(err, errDenied) {
+		t.Fatalf("terminal Pod retained the lease: %v", err)
+	}
+}
+
 func TestFreshPolicyRequiresSyncedInputs(t *testing.T) {
 	b := testBinding()
 	n, p, ns := objects(b)

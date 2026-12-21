@@ -142,18 +142,28 @@ func TestMutualTLSStream(t *testing.T) {
 	}
 	defer s.stop()
 	handler := &policyServer{source: s}
-	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// The transport is loopback only in this test. The real server requires
 		// the node's routed source address independently of TLS.
 		r.RemoteAddr = net.JoinHostPort(b.NodeIPv4.String(), "1234")
 		handler.ServeHTTP(w, r)
-	}))
-	srv.TLS, err = serverTLS(cfg.CAFile, cert, key)
+	})
+	serverConfig, err := serverTLS(cfg.CAFile, cert, key)
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv.StartTLS()
-	defer srv.Close()
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", serverConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- serve(ctx, ln, h) }()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}()
 	tr, err := clientTransport(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -162,7 +172,7 @@ func TestMutualTLSStream(t *testing.T) {
 		if address != "private.test:9457" {
 			return nil, fmt.Errorf("unexpected address %s", address)
 		}
-		return (&net.Dialer{}).DialContext(ctx, network, srv.Listener.Addr().String())
+		return (&net.Dialer{}).DialContext(ctx, network, ln.Addr().String())
 	}
 	connect := func(b Binding) (*stream, error) { return subscribe(ctx, cfg.Endpoint, b, tr) }
 	wrong := b
