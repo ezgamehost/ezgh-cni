@@ -1,8 +1,9 @@
 name: CI from nothing
 
 # CI on main without its Go caches, twice a week. That refills them (GitHub drops a cache unused for
-# seven days, Go an entry unused for five) and starts them small again, retests what a cached result
-# would hide and runs the Dockerfile's build stage.
+# seven days, Go an entry unused for five), starts them small again, retests what a cached result
+# would hide and runs the
+# Dockerfile's build stage.
 # In its own file: after 60 quiet days GitHub disables a scheduled workflow, all its triggers included.
 on:
   schedule:
