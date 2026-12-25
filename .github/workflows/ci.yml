@@ -1,10 +1,14 @@
 name: CI
 
-# Lint and tests on every pull request and push to main; nothing here has a secret or pushes.
+# Lint, builds, tests and kernel tests on every pull request and push to main; nothing here has a secret or pushes.
+# Two jobs, each running its checks as parallel steps over its own Go cache: the race detector
+# compiles every dependency again, so the jobs would share little. fresh.yml runs both without a
+# cache, twice a week.
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
 
 permissions:
   contents: read
@@ -15,105 +19,106 @@ concurrency:
 
 jobs:
   lint:
-    name: Lint
+    name: Lint, builds, kernel tests
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15 # with no cache everything compiles from nothing
+    env:
+      # As the binaries ship, in every step: vet, staticcheck and the builds then share one compile.
+      CGO_ENABLED: 0
+      GOFLAGS: -trimpath
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      # The runner's Go fetches go.mod's exact version as a module, which the cache below keeps;
+      # setup-go would download it in every job.
+      - &toolchain
+        name: Go version
+        run: echo "GOTOOLCHAIN=go$(awk '$1 == "go" { print $2 }' go.mod)" >> "$GITHUB_ENV"
+      # The job's modules, builds, test and staticcheck results from the last run on main:
+      # unchanged packages neither compile nor test again.
+      - &restore
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.event_name != 'schedule'
         with:
-          go-version-file: go.mod
-      - name: gofmt
+          path: &cached |
+            ~/.cache/go-build
+            ~/.cache/staticcheck
+            ~/go/pkg/mod
+          key: go-v1-${{ github.job }}-${{ github.run_id }}
+          restore-keys: go-v1-${{ github.job }}-
+      # Go reuses a test result only if the files the test read keep their mtime, which a checkout
+      # resets: derive it from the content instead.
+      - &mtimes
+        name: content mtimes
         run: |
-          unformatted=$(gofmt -l .)
-          [ -z "$unformatted" ] || { echo "not gofmt-ed:"; echo "$unformatted"; exit 1; }
-      # service-template's pipeline vets and lints the vendored kit; here, what this repository owns
-      # and the kit packages it builds on.
-      - name: go vet
-        run: go vet $(go list ./... | grep -v /internal/kit/)
-      # The kernel tests run in the netns job; vet them here too.
-      - run: go vet -tags netns ./internal/cni/...
-      - name: staticcheck
-        run: go run honnef.co/go/tools/cmd/staticcheck@v0.8.1 $(go list ./... | grep -v /internal/kit/)
-      - run: scripts/check-logging.sh
-
-  arm64:
-    # Releases ship arm64 binaries too: they must keep building.
-    name: linux/arm64 build
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+          git ls-files -sz | python3 -c '
+          import os, sys
+          for e in sys.stdin.buffer.read().split(b"\0")[:-1]:
+              meta, path = e.split(b"\t", 1)
+              t = int(meta.split()[1][:7], 16)
+              os.utime(path, (t, t), follow_symlinks=False)'
+      - parallel:
+          # service-template's pipeline vets and lints the vendored kit; here, what this repository
+          # owns and the kit packages it builds on.
+          - name: vet, staticcheck
+            run: |
+              mapfile -t packages < <(go list ./... | grep -v /internal/kit/)
+              go vet "${packages[@]}"
+              go vet -tags netns ./internal/cni/... # the kernel tests below
+              go run honnef.co/go/tools/cmd/staticcheck@v0.8.1 "${packages[@]}"
+          - name: gofmt, logging
+            run: |
+              unformatted=$("$(go env GOROOT)/bin/gofmt" -l .)
+              [ -z "$unformatted" ] || { echo "not gofmt-ed:"; echo "$unformatted"; exit 1; }
+              scripts/check-logging.sh
+          # Releases ship arm64 binaries too: they must keep building.
+          - name: linux/arm64 build
+            run: GOARCH=arm64 nice go build -o /dev/null ./cmd/...
+          # The image around a binary built here, as the Dockerfile's build stage builds it. fresh.yml
+          # runs that stage too.
+          - name: image (built, not pushed)
+            env:
+              BUILD_STAGE: ${{ github.event_name != 'schedule' && format('--build-context=build={0}/image', runner.temp) || '' }}
+            run: |
+              grep "^FROM .*/golang:${GOTOOLCHAIN#go}-alpine AS build$" Dockerfile || { echo "the Dockerfile builds with another Go than go.mod's"; exit 1; }
+              go build -trimpath -ldflags="-s -w" -o "$RUNNER_TEMP/image/out/ezgh-vpc-cni" ./cmd/ezgh-vpc-cni
+              GOBIN="$RUNNER_TEMP/image/out" go install -trimpath -ldflags="-s -w" "github.com/containernetworking/plugins/plugins/meta/portmap@$(go list -m -f '{{.Version}}' github.com/containernetworking/plugins)"
+              docker build $BUILD_STAGE -t kubernetes/vpc-cni:ci .
+              # ipamd calls network-api over HTTPS: the image needs the public roots (Gate 2:
+              # debian-slim without ca-certificates refused network-api's certificate on every node).
+              docker run --rm --entrypoint test kubernetes/vpc-cni:ci -s /etc/ssl/certs/ca-certificates.crt
+          # The kernel tests (build tag netns): veths, routes, rules, the dummy pod identity link and
+          # nftables, each test in its own network namespaces (scripts/netns-test.sh on a Mac), as
+          # root with the runner's nftables and iproute2. Under EZGH_CNI_KERNEL_TESTS=required a test
+          # that would skip fails, and so does the step.
+          - name: go test -tags netns (as root)
+            shell: bash
+            run: |
+              sudo modprobe dummy || { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends "linux-modules-extra-$(uname -r)" && sudo modprobe dummy; }
+              # Upstream portmap at go.mod's plugins version, for the hostPort test (the image ships it).
+              go install "github.com/containernetworking/plugins/plugins/meta/portmap@$(go list -m -f '{{.Version}}' github.com/containernetworking/plugins)"
+              go test -tags netns -count=1 -v -exec "sudo env EZGH_CNI_KERNEL_TESTS=required EZGH_CNI_PORTMAP=$(go env GOPATH)/bin/portmap" ./internal/cni/... | tee "$RUNNER_TEMP/netns.log"
+              if grep -qE '^\s*--- SKIP' "$RUNNER_TEMP/netns.log"; then echo "::error::kernel tests skipped"; exit 1; fi
+      - &save
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version-file: go.mod
-      - run: GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build ./cmd/...
+          path: *cached
+          key: go-v1-${{ github.job }}-${{ github.run_id }}
 
   test:
     name: Tests
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version-file: go.mod
+      - *checkout
+      - *toolchain
+      - *restore
+      - *mtimes
       - name: go test -race
         # service-template's pipeline owns the vendored kit's tests.
         run: |
           mapfile -t packages < <(go list ./... | grep -v /internal/kit/)
-          go test -race "${packages[@]}"
-
-  netns:
-    # The kernel tests (build tag netns): veths, routes, rules, the dummy pod identity link and
-    # nftables, each test in its own network namespaces (scripts/netns-test.sh on a Mac).
-    name: Kernel tests (netns)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version-file: go.mod
-      - name: nftables, iproute2 and the dummy module
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends nftables iproute2
-          sudo modprobe dummy || { sudo apt-get install -y -qq --no-install-recommends "linux-modules-extra-$(uname -r)" && sudo modprobe dummy; }
-      - name: go test -tags netns (as root)
-        # Under EZGH_CNI_KERNEL_TESTS=required a test that would skip fails, and so does the step.
-        shell: bash
-        run: |
-          # Upstream portmap at go.mod's plugins version, for the hostPort test (the image ships it).
-          go install "github.com/containernetworking/plugins/plugins/meta/portmap@$(go list -m -f '{{.Version}}' github.com/containernetworking/plugins)"
-          go test -tags netns -count=1 -v -exec "sudo env EZGH_CNI_KERNEL_TESTS=required EZGH_CNI_PORTMAP=$(go env GOPATH)/bin/portmap" ./internal/cni/... | tee "$RUNNER_TEMP/netns.log"
-          if grep -qE '^\s*--- SKIP' "$RUNNER_TEMP/netns.log"; then echo "::error::kernel tests skipped"; exit 1; fi
-
-  image:
-    name: Image (built, not pushed)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          platforms: linux/amd64
-          push: false
-          load: true
-          tags: kubernetes/vpc-cni:ci
-      # ipamd calls network-api over HTTPS: the image needs the public roots (Gate 2: debian-slim
-      # without ca-certificates refused network-api's certificate on every node).
-      - name: image trusts the public roots
-        run: docker run --rm --entrypoint test kubernetes/vpc-cni:ci -s /etc/ssl/certs/ca-certificates.crt
+          go test -v -race "${packages[@]}"
+      - *save

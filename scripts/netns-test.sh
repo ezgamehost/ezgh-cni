@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs the kernel tests (build tag netns) as root in a throwaway Debian with iproute2, nftables, procps:
-# Apple container on a Mac, Docker elsewhere. CI's netns job runs the same tests with sudo instead.
+# Apple container on a Mac, Docker elsewhere. CI's lint job runs the same tests with sudo instead.
 # EZGH_CNI_KERNEL_TESTS=required turns a test that would skip into a failure. After
 # databases-stack's deploy/node/test.sh.
 #   scripts/netns-test.sh [packages...]   (default ./internal/cni/...; FLAGS="-test.run X" passes flags)
