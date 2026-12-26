@@ -140,6 +140,15 @@ jobs:
     timeout-minutes: 15
     steps:
       - *checkout
+      # The image without our binaries, meanwhile: its packages take longer than the rest of the job.
+      # Go's files stay in memory because Docker syncs the whole disk after every layer.
+      - name: base image, packages
+        id: packages
+        background: true
+        run: sed '/^COPY --from=build /,$d' Dockerfile | docker build -f - .
+      - name: Go's files in memory
+        run: |
+          for d in ~/go ~/.cache/go-build; do mkdir -p "$d"; sudo mount -t tmpfs -o "uid=$(id -u),mode=755" tmpfs "$d"; done
       - *toolchain
       - *restore
       # Built as in the Dockerfile's build stage, which this directory replaces below; without a
@@ -149,6 +158,7 @@ jobs:
           grep "^FROM .*/golang:${GOTOOLCHAIN#go}-alpine AS build$" Dockerfile || { echo "::error::the Dockerfile builds with another Go than go.mod's"; exit 1; }
           CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$RUNNER_TEMP/image/out/ezgh-vpc-cni" ./cmd/ezgh-vpc-cni
           CGO_ENABLED=0 GOBIN="$RUNNER_TEMP/image/out" go install -trimpath -ldflags="-s -w" "github.com/containernetworking/plugins/plugins/meta/portmap@$(go list -m -f '{{.Version}}' github.com/containernetworking/plugins)"
+      - wait: packages
       - name: docker build
         env:
           BUILD_STAGE: ${{ github.event_name != 'schedule' && format('--build-context=build={0}/image', runner.temp) || '' }}
