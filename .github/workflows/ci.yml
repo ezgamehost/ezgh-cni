@@ -33,6 +33,7 @@ jobs:
         name: Go version
         run: echo "GOTOOLCHAIN=go$(awk '$1 == "go" { print $2 }' go.mod)" >> "$GITHUB_ENV"
       - &restore
+        id: cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: github.event_name != 'schedule'
         with:
@@ -128,7 +129,7 @@ jobs:
           # Upstream portmap at go.mod's plugins version, for the hostPort test (the image ships it).
           go install "github.com/containernetworking/plugins/plugins/meta/portmap@$(go list -m -f '{{.Version}}' github.com/containernetworking/plugins)"
           # Only the tagged files' tests: the packages' other tests run in the test job.
-          tests=$(grep -rl '^//go:build netns' internal/cni | xargs grep -ho '^func Test[A-Za-z0-9_]*' | cut -d' ' -f2 | paste -sd'|')
+          tests=$(grep -rlE '^//go:build .*\bnetns\b' internal/cni | xargs grep -ho '^func Test[A-Za-z0-9_]*' | cut -d' ' -f2 | paste -sd'|')
           go test -tags netns -count=1 -v -run "^($tests)$" -exec "sudo env EZGH_CNI_KERNEL_TESTS=required EZGH_CNI_PORTMAP=$(go env GOPATH)/bin/portmap" ./internal/cni/... | tee "$RUNNER_TEMP/netns.log"
           if grep -qE '^\s*--- SKIP' "$RUNNER_TEMP/netns.log"; then echo "::error::kernel tests skipped"; exit 1; fi
       - *shrink
@@ -152,7 +153,7 @@ jobs:
       - *toolchain
       - *restore
       # Built as in the Dockerfile's build stage, which this directory replaces below; without a
-      # cache (fresh.yml) that stage runs itself.
+      # cache (fresh.yml, or a push after a quiet week) that stage runs itself.
       - name: go build
         run: |
           grep "^FROM .*/golang:${GOTOOLCHAIN#go}-alpine AS build$" Dockerfile || { echo "::error::the Dockerfile builds with another Go than go.mod's"; exit 1; }
@@ -161,7 +162,7 @@ jobs:
       - wait: packages
       - name: docker build
         env:
-          BUILD_STAGE: ${{ github.event_name != 'schedule' && format('--build-context=build={0}/image', runner.temp) || '' }}
+          BUILD_STAGE: ${{ steps.cache.outputs.cache-matched-key && format('--build-context=build={0}/image', runner.temp) || '' }}
         run: docker build $BUILD_STAGE -t kubernetes/vpc-cni:ci .
       # ipamd calls network-api over HTTPS: the image needs the public roots (Gate 2: debian-slim
       # without ca-certificates refused network-api's certificate on every node).
