@@ -60,9 +60,11 @@ jobs:
       # The unpacked modules are enough.
       - &shrink
         name: drop module archives
+        if: github.ref == 'refs/heads/main'
         run: find ~/go/pkg/mod/cache/download -name '*.zip' -delete
       - &save
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.ref == 'refs/heads/main'
         with:
           path: *cached
           key: go-v1-${{ github.job }}-${{ github.run_id }}
@@ -138,11 +140,6 @@ jobs:
     timeout-minutes: 15
     steps:
       - *checkout
-      # The image without our binaries, meanwhile: its packages take longer than the rest of the job.
-      - name: base image, packages
-        id: packages
-        background: true
-        run: sed '/^COPY --from=build /,$d' Dockerfile | docker build -f - .
       - *toolchain
       - *restore
       # Built as in the Dockerfile's build stage, which this directory replaces below; without a
@@ -152,7 +149,6 @@ jobs:
           grep "^FROM .*/golang:${GOTOOLCHAIN#go}-alpine AS build$" Dockerfile || { echo "::error::the Dockerfile builds with another Go than go.mod's"; exit 1; }
           CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$RUNNER_TEMP/image/out/ezgh-vpc-cni" ./cmd/ezgh-vpc-cni
           CGO_ENABLED=0 GOBIN="$RUNNER_TEMP/image/out" go install -trimpath -ldflags="-s -w" "github.com/containernetworking/plugins/plugins/meta/portmap@$(go list -m -f '{{.Version}}' github.com/containernetworking/plugins)"
-      - wait: packages
       - name: docker build
         env:
           BUILD_STAGE: ${{ github.event_name != 'schedule' && format('--build-context=build={0}/image', runner.temp) || '' }}
