@@ -271,3 +271,6 @@ func nth(pr netip.Prefix, i *big.Int) netip.Addr {
 	v.FillBytes(b[:])
 	return netip.AddrFrom16(b)
 }
+
+// TmpCI only measures what a change here costs.
+func TmpCI() int { return 1 }
