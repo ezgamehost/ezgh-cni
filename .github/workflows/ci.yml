@@ -52,7 +52,7 @@ jobs:
               go vet "${packages[@]}"
               # The kernel tests run in the netns job; vet them here too.
               go vet -tags netns ./internal/cni/...
-              go run honnef.co/go/tools/cmd/staticcheck@v0.8.1 "${packages[@]}"
+              go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 "${packages[@]}"
           - name: gofmt, logging
             run: |
               unformatted=$("$(go env GOROOT)/bin/gofmt" -l .)

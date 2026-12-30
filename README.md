@@ -44,7 +44,7 @@ Logs are structured JSON.
 
 ## Building from source
 
-Requires Go 1.27.1 or later.
+Requires Go 1.27.5 or later.
 
 ```sh
 CGO_ENABLED=0 GOOS=linux go build ./cmd/ezgh-vpc-cni

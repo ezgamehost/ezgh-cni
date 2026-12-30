@@ -3,7 +3,7 @@
 # upstream portmap (hostPort) at the containernetworking/plugins release go.mod pins, static.
 # The install init container copies both to the node's /opt/cni/bin.
 # Build context: the repository root.
-FROM mirror.gcr.io/library/golang:1.27.1-alpine AS build
+FROM mirror.gcr.io/library/golang:1.27.5-alpine AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
